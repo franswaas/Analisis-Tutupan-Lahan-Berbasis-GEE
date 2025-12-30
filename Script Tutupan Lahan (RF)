@@ -1,0 +1,458 @@
+// RF-RGB
+
+// Masking citra Sentinel-2
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+
+  // Bits 10 and 11 are clouds and cirrus, respectively
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+
+  // Both flags should be set to zero, indicating clear conditions
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0).and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return image.updateMask(mask).divide(10000);
+}
+
+// Citra S2_SR
+var img = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+                  .filterBounds(roi)
+                  .filterDate('2016-01-01', '2025-10-31')
+                  .filterMetadata('CLOUDY_PIXEL_PERCENTAGE', 'less_than', 2)
+                  // Berikutnya memilih band yang diekspor
+                  // .select('B2','B3','B4','B8','QA60')
+                  // .select('B2','B3','B4','QA60')
+                  .select('B2','B3','B4','B5','B6','B7','B8','B8A','B9','B11','B12','QA60')
+                  .map(maskS2clouds)
+                  .median()
+                  .clip(roi);
+
+// Visualisasi citra
+Map.addLayer(img, {bands: ['B4', 'B3', 'B2'], min: 0, max: 0.15}, 'RGB');
+Map.centerObject(roi, 12);
+
+// Melakukan merge untuk menggabungkan tiap kelas training point menjadi satu
+var training_points = tanah_terbuka.merge(vegetasi).merge(badan_air).merge(permukiman).merge(awan);
+
+// Perlu dilakukan pemisahan antara fitur untuk training dan fitur untuk uji akurasi
+var cek_acc = cek_tanah_terbuka.merge(cek_vegetasi).merge(cek_badan_air).merge(cek_permukiman).merge(cek_awan);
+
+// Mendefinisikan band yang akan digunakan untuk klasifikasi
+var bands = ['B2','B3','B4','B5','B6','B7','B8','B8A','B9','B11','B12'];
+
+// Memilih atribut yang digunakan untuk training
+var label = 'Class';
+
+// Melakukan sampling di tiap titik pixel training 
+var sampling = img.sampleRegions({
+  collection: training_points,
+  properties: ['Class'],
+  scale:10
+});
+print("Sampling ", sampling);
+
+// Memilih metode ML untuk klasifikasi (pilih 2)
+// Bertujuan untuk melatih komputer dengan data sampling yang kita buat
+var trained = ee.Classifier.smileRandomForest(99).train(sampling, label, bands);
+
+// Bagian ini untuk melakukan klasifikasi berdasarkan hasil training
+var classified = img.select(bands).classify(trained);
+
+// Membuat split dengan UI di GEE
+// Membuat inisiasi kanvas kedua
+var Map2 = ui.Map();
+
+// Melakukan visualisasi
+Map.centerObject(roi, 12);
+Map2.addLayer(classified.clip(roi),
+             {min: 0, max: 4, palette: ['green', 'red','gold', 'blue', 'white']},'Classification');
+// Catatan untuk pewarnaan
+// green >>> Vegetasi
+// Red   >>> Permukiman
+// Gold  >>> Tanah Terbuka
+// Blue  >>> Badan Air
+// White >>> Awan
+
+// Menghubungkan kedua kanvas
+var linker = ui.Map.Linker([ui.root.widgets().get(0), Map2]);
+
+// UI SplitPanel digunakan untuk menampilkan kedua kanvas berdampingan
+var splitPanel = ui.SplitPanel({
+  firstPanel: linker.get(0),
+  secondPanel: linker.get(1),
+  orientation: 'horizontal',
+  wipe: true,
+  style: {stretch: 'both'}
+});
+
+// Me-reset split panel
+ui.root.widgets().reset([splitPanel]);
+
+// Zoom in ke titik POI
+Map2.centerObject(roi, 12);
+             
+// Melakukan sampling untuk uji akurasi
+var validation = classified.sampleRegions({
+  collection: cek_acc,
+  properties: ['Class'],
+  scale: 10,
+});
+
+// Resubtitution accuracy             
+print('Validation error matrix: ', trained.confusionMatrix());
+
+// Membandingkan nilai piksel dari hasil klasifikasi dan data uji
+var testAccuracy = validation.errorMatrix('Class', 'classification');
+
+// Matriks Konfusi: Predictive Accuracy
+print('Validation error matrix: ', testAccuracy);
+
+// Nilai Overall Accuracy
+print('Validation overall accuracy: ', testAccuracy.accuracy());
+
+
+// ===================================================================
+// == 5. UJI AKURASI & METRIK LENGKAP (METODOLOGI YANG BENAR)
+// ===================================================================
+
+// --- 5B. Akurasi Validasi (Metodologi yang Benar) ---
+// 1. Ambil sampel dari citra MENTAH (img) di lokasi titik validasi (cek_acc)
+var validation_data = img.sampleRegions({
+  collection: cek_acc,
+  properties: [label], // Mengambil label kelas (Class) dari cek_acc
+  scale: 10
+});
+
+// 2. Klasifikasikan data validasi menggunakan model yang sudah dilatih
+var validated = validation_data.classify(trained);
+
+// 3. Filter data 'null'
+var validated_filtered = validated.filter(
+  ee.Filter.notNull(['Class', 'classification'])
+);
+
+// 4. Buat Matriks Konfusi
+//    Gunakan nama variabel yang baru (misalnya finalMatrix) untuk menghindari konflik.
+var finalMatrix = validated_filtered.errorMatrix('Class', 'classification');
+
+// --- 5C. Cetak Semua Metrik Kinerja ---
+print('--------------------------------------------------');
+print('--- HASIL UJI AKURASI (VALIDASI EKSTERNAL) ---');
+
+// Matriks Konfusi
+print('Validation Error Matrix:', finalMatrix);
+
+// Akurasi Keseluruhan (Overall Accuracy)
+print('Validation Overall Accuracy:', finalMatrix.accuracy());
+
+// Koefisien Kappa
+print('Validation Kappa Coefficient:', finalMatrix.kappa());
+
+// ===================================================================
+// == 5C. CETAK METRIK LENGKAP (PERHITUNGAN MANUAL FINAL)
+// ===================================================================
+
+// Ambil array matriks mentah dari objek finalMatrix
+var arrayMatrix = finalMatrix.array();
+
+// 1. Ambil elemen diagonal (True Positives)
+// Menggunakan hardcode .get() yang terjamin berhasil
+var diag = ee.Array([
+    arrayMatrix.get([0, 0]), 
+    arrayMatrix.get([1, 1]), 
+    arrayMatrix.get([2, 2]), 
+    arrayMatrix.get([3, 3]), 
+    arrayMatrix.get([4, 4])  
+]);
+print('True Positives (Diagonal):', diag); 
+
+// 2. Ambil jumlah per baris (Total Aktual/Ground Truth)
+// axes:[1] menjumlahkan kolom, menghasilkan array 2D (5x1)
+var row_sums_2D = arrayMatrix.reduce({
+    reducer: ee.Reducer.sum(), 
+    axes: [1]
+});
+// KONVERSI DIMENSI FINAL: Meratakan array 2D (5x1) menjadi 1D (5)
+var row_sums = row_sums_2D.project([0]);
+
+
+// 3. Ambil jumlah per kolom (Total Prediksi/Klasifikasi)
+// axes:[0] menjumlahkan baris, menghasilkan array 2D (1x5)
+var col_sums_2D = arrayMatrix.reduce({
+    reducer: ee.Reducer.sum(), 
+    axes: [0]
+});
+// KONVERSI DIMENSI FINAL: Meratakan array 2D (1x5) menjadi 1D (5)
+var col_sums = col_sums_2D.project([1]);
+
+
+// 4. RECALL (Producer's Accuracy)
+// Formula: TP / (TP + FN) = Diagonal (1D) / Jumlah Baris (1D)
+var recall = diag.divide(row_sums);
+print('Recall (Producer Accuracy) per kelas:', recall);
+
+// 5. PRECISION (User's Accuracy)
+// Formula: TP / (TP + FP) = Diagonal (1D) / Jumlah Kolom (1D)
+var precision = diag.divide(col_sums);
+print('Precision (User Accuracy) per kelas:', precision);
+
+// 6. F1-SCORE
+// Formula: 2 * (Precision * Recall) / (Precision + Recall)
+var f1Score = precision.multiply(recall)
+    .multiply(2)
+    .divide(precision.add(recall));
+print('F1-Score per kelas:', f1Score);
+print('--------------------------------------------------');
+
+// Menggunakan dilasi untuk mengurangi noise
+var dilated = classified.focal_max({radius: 1, units: 'pixels'});
+
+// Menggunakan erosi untuk menghaluskan batas
+var eroded = dilated.focal_min({radius: 1, units: 'pixels'});
+
+// Menambahkan layer hasil klasifikasi yang sudah di-smooth
+Map2.addLayer(eroded, {min: 0, max: 4, palette: ['green', 'red','gold', 'blue', 'white']}, 'Hasil Klasifikasi RF', true);
+Export.image.toDrive({
+  image: classified.toInt8().clip(roi),
+  description: 'Klasifikasi_RF',
+  scale: 10,
+  region: roi,
+  maxPixels: 1e13
+});
+
+
+// RF - NDBI, NDVI, dan SWI
+
+// Masking citra Sentinel-2
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+
+  // Bits 10 and 11 are clouds and cirrus, respectively
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+
+  // Both flags should be set to zero, indicating clear conditions
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0).and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return image.updateMask(mask).divide(10000);
+}
+
+// Citra S2_SR
+var img = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+                  .filterBounds(roi)
+                  .filterDate('2016-01-01', '2025-10-31')
+                  .filterMetadata('CLOUDY_PIXEL_PERCENTAGE', 'less_than', 2)
+                  // Berikutnya memilih band yang diekspor
+                  // .select('B2','B3','B4','B8','QA60')
+                  // .select('B2','B3','B4','QA60')
+                  .select('B2','B3','B4','B5','B6','B7','B8','B8A','B9','B11','B12','QA60')
+                  .map(maskS2clouds)
+                  .median()
+                  .clip(roi);
+
+// Visualisasi citra
+Map.addLayer(img, {bands: ['B4', 'B3', 'B2'], min: 0, max: 0.15}, 'RGB');
+Map.centerObject(roi, 12);
+
+// Normalized Difference Built-Up Index (NDBI) --> (SWIR1 - NIR) / (SWIR1 + NIR)
+var NDBI = img.normalizedDifference(['B11','B8']).rename(['NDBI']);
+var NDBIparam = {min: -0.5,max: 0.1, gamma:1};
+//print ('Normalized Difference Built-Up Index (NDBI)', NDBI);
+Map.addLayer(NDBI, NDBIparam, 'NDBI', 0);
+
+// Normalized Difference Vegetation Index (NDVI) --> (NIR - RED) / (NIR + RED)
+var NDVI = img.normalizedDifference(['B8','B4']).rename(['NDVI']);
+var NDVIparam = {min: -0.3,max: 0.7, gamma:1};
+//print ('Normalized Difference Vegetation Index (NDVI)', NDVI);
+Map.addLayer(NDVI, NDVIparam, 'NDVI', 0);
+
+// Sentinel Water Index (SWI) --> (NIR - SWIR1) / (NIR + SWIR1)
+var SWI = img.normalizedDifference(['B8','B11']).rename(['SWI']);
+var SWIparam = {min: -0.1,max: 0.5, gamma:1};
+//print ('Sentinel Water Index (SWI)', SWI);
+Map.addLayer(SWI, SWIparam, 'SWI', 0);
+
+// Penggabungan layer (layer stacking) dataset citra Sentinel-2
+var Komposit = ee.Image([NDBI, NDVI, SWI]);
+Map.addLayer(Komposit, {bands: ['NDBI', 'NDVI', 'SWI'], min: -0.3, max: 0.7}, 'Komposit');
+
+
+// Melakukan merge untuk menggabungkan tiap kelas training point menjadi satu
+var training_points = tanah_terbuka.merge(vegetasi).merge(badan_air).merge(permukiman).merge(awan);
+
+// Perlu dilakukan pemisahan antara fitur untuk training dan fitur untuk uji akurasi
+var cek_acc = cek_tanah_terbuka.merge(cek_vegetasi).merge(cek_badan_air).merge(cek_permukiman).merge(cek_awan);
+
+// Mendefinisikan band yang akan digunakan untuk klasifikasi
+var bands = ['NDBI', 'NDVI', 'SWI'];
+
+// Memilih atribut yang digunakan untuk training
+var label = 'Class';
+
+// Melakukan sampling di tiap titik pixel training 
+var sampling = Komposit.sampleRegions({
+  collection: training_points,
+  properties: ['Class'],
+  scale:10
+});
+print("Sampling ", sampling);
+
+// Memilih metode ML untuk klasifikasi (pilih 2)
+// Bertujuan untuk melatih komputer dengan data sampling yang kita buat
+var trained = ee.Classifier.smileRandomForest(99).train(sampling, label, bands);
+
+// Bagian ini untuk melakukan klasifikasi berdasarkan hasil training
+var classified = Komposit.select(bands).classify(trained);
+
+// Membuat split dengan UI di GEE
+// Membuat inisiasi kanvas kedua
+var Map2 = ui.Map();
+
+// Melakukan visualisasi
+Map.centerObject(roi, 12);
+Map2.addLayer(classified.clip(roi),
+             {min: 0, max: 4, palette: ['green', 'red','gold', 'blue', 'white']},'Classification');
+// Catatan untuk pewarnaan
+// green >>> Vegetasi
+// Red   >>> Permukiman
+// Gold  >>> Tanah Terbuka
+// Blue  >>> Badan Air
+// White >>> Awan
+
+// Menghubungkan kedua kanvas
+var linker = ui.Map.Linker([ui.root.widgets().get(0), Map2]);
+
+// UI SplitPanel digunakan untuk menampilkan kedua kanvas berdampingan
+var splitPanel = ui.SplitPanel({
+  firstPanel: linker.get(0),
+  secondPanel: linker.get(1),
+  orientation: 'horizontal',
+  wipe: true,
+  style: {stretch: 'both'}
+});
+
+// Me-reset split panel
+ui.root.widgets().reset([splitPanel]);
+
+// Zoom in ke titik POI
+Map2.centerObject(roi, 12);
+             
+// Melakukan sampling untuk uji akurasi
+var validation = Komposit.sampleRegions({
+  collection: cek_acc,
+  properties: ['Class'],
+  scale: 10,
+});
+
+// Resubtitution accuracy             
+print('Validation error matrix: ', trained.confusionMatrix());
+
+// Membandingkan nilai piksel dari hasil klasifikasi dan data uji
+var testAccuracy = validation.errorMatrix('Class', 'classification');
+
+// Matriks Konfusi: Predictive Accuracy
+print('Validation error matrix: ', testAccuracy);
+
+// Nilai Overall Accuracy
+print('Validation overall accuracy: ', testAccuracy.accuracy());
+
+
+// ===================================================================
+// == 5. UJI AKURASI & METRIK LENGKAP (METODOLOGI YANG BENAR)
+// ===================================================================
+
+// --- 5B. Akurasi Validasi (Metodologi yang Benar) ---
+// 1. Ambil sampel dari citra indeks (Komposit) di lokasi titik validasi (cek_acc)
+var validation_data = Komposit.sampleRegions({
+  collection: cek_acc,
+  properties: [label], // Mengambil label kelas (Class) dari cek_acc
+  scale: 10
+});
+
+// 2. Klasifikasikan data validasi menggunakan model yang sudah dilatih
+var validated = validation_data.classify(trained);
+
+// 3. Filter data 'null'
+var validated_filtered = validated.filter(
+  ee.Filter.notNull(['Class', 'classification'])
+);
+
+// 4. Buat Matriks Konfusi
+//    Gunakan nama variabel yang baru (misalnya finalMatrix) untuk menghindari konflik.
+var finalMatrix = validated_filtered.errorMatrix('Class', 'classification');
+
+// --- 5C. Cetak Semua Metrik Kinerja ---
+print('--------------------------------------------------');
+print('--- HASIL UJI AKURASI (VALIDASI EKSTERNAL) ---');
+
+// Matriks Konfusi
+print('Validation Error Matrix:', finalMatrix);
+
+// Akurasi Keseluruhan (Overall Accuracy)
+print('Validation Overall Accuracy:', finalMatrix.accuracy());
+
+// Koefisien Kappa
+print('Validation Kappa Coefficient:', finalMatrix.kappa());
+
+// ... (setelah print('Validation Kappa Coefficient:', finalMatrix.kappa());)
+
+// ===================================================================
+// == 5C. CETAK METRIK LENGKAP (PERHITUNGAN DARI ARRAY MATRIKS)
+// ===================================================================
+
+// Ambil array matriks mentah dari objek finalMatrix
+var arrayMatrix = finalMatrix.array();
+
+// 1. Ambil elemen diagonal (True Positives)
+// SOLUSI KRITIS: Menggunakan slice() yang stabil untuk mendapatkan diagonal (TP)
+var diag = ee.Array.cat([
+    arrayMatrix.get([0, 0]), 
+    arrayMatrix.get([1, 1]), 
+    arrayMatrix.get([2, 2]), 
+    arrayMatrix.get([3, 3]), 
+    arrayMatrix.get([4, 4])  
+]).project([0]);
+
+// 2. Ambil jumlah per baris (Total Aktual/Ground Truth)
+// axes:[1] menjumlahkan kolom, menghasilkan array 2D (5x1)
+var row_sums_2D = arrayMatrix.reduce({
+    reducer: ee.Reducer.sum(), 
+    axes: [1]
+});
+// KONVERSI DIMENSI: Meratakan array 2D (5x1) menjadi 1D (5) menggunakan .project()
+var row_sums = row_sums_2D.project([0]);
+
+// 3. Ambil jumlah per kolom (Total Prediksi/Klasifikasi)
+// axes:[0] menjumlahkan baris, menghasilkan array 2D (1x5)
+var col_sums_2D = arrayMatrix.reduce({
+    reducer: ee.Reducer.sum(), 
+    axes: [0]
+});
+// KONVERSI DIMENSI: Meratakan array 2D (1x5) menjadi 1D (5) menggunakan .project()
+var col_sums = col_sums_2D.project([1]);
+
+// 4. RECALL (Producer's Accuracy)
+// Formula: TP / (Total Aktual)
+var recall = diag.divide(row_sums);
+print('Recall (Producer Accuracy) per kelas:', recall.toList());
+
+// 5. PRECISION (User's Accuracy)
+// Formula: TP / (Total Prediksi)
+var precision = diag.divide(col_sums);
+print('Precision (User Accuracy) per kelas:', precision.toList());
+
+// 6. F1-SCORE
+// Formula: 2 * (Precision * Recall) / (Precision + Recall)
+var f1Score = precision.multiply(recall)
+    .multiply(2)
+    .divide(precision.add(recall));
+print('F1-Score per kelas:', f1Score.toList());
+print('--------------------------------------------------');
+
+
+// Menggunakan dilasi untuk mengurangi noise
+var dilated = classified.focal_max({radius: 1, units: 'pixels'});
+
+// Menggunakan erosi untuk menghaluskan batas
+var eroded = dilated.focal_min({radius: 1, units: 'pixels'});
+
+// Menambahkan layer hasil klasifikasi yang sudah di-smooth
+Map2.addLayer(eroded, {min: 0, max: 4, palette: ['green', 'red','gold', 'blue', 'white']}, 'Hasil Klasifikasi RF + NDBI, NDVI, SWI', true);
